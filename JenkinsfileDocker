@@ -1,46 +1,83 @@
-
 pipeline {
     agent any
-
-    environment {
-        IMAGE_NAME = "selenium-test"
-        CONTAINER_NAME = "selenium-test-container"
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        timestamps()
     }
-
+    triggers { githubPush() }
+    parameters {
+        string(name: 'QA_EMAIL', defaultValue: 'shahrozeafaq5@gmail.com', description: 'QA recipient for this lab')
+    }
     stages {
-
         stage('Checkout') {
             steps {
-                checkout scm
-            }
-        }
-
-        stage('Build Docker Image') {
-            steps {
-                dir('Selenium-project-docker') {
-                    sh 'docker build -t ${IMAGE_NAME} .'
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    deleteDir()
+                    checkout scm
                 }
             }
         }
-
-        stage('Run Selenium Tests') {
+        stage('Build Docker Image') {
+            when { expression { currentBuild.currentResult == 'SUCCESS' } }
             steps {
-                dir('Selenium-project-docker') {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
                     sh '''
-                        docker run --name ${CONTAINER_NAME} ${IMAGE_NAME}
+                        docker build -t selenium-practice-tests:latest Selenium-project-docker
                     '''
                 }
             }
         }
-    }
-
-    post {
-        always {
-            dir('Selenium-project-docker') {
-                sh '''
-                    docker rm -f ${CONTAINER_NAME} || true
-                    docker rmi ${IMAGE_NAME} || true
-                '''
+        stage('Run Selenium Tests') {
+            when { expression { currentBuild.currentResult == 'SUCCESS' } }
+            steps {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    sh '''
+                        mkdir -p reports
+                        JENKINS_HOST_HOME=$(docker inspect jenkins --format '{{range .Mounts}}{{if eq .Destination "/var/jenkins_home"}}{{.Source}}{{end}}{{end}}')
+                        test -n "$JENKINS_HOST_HOME"
+                        case "$WORKSPACE" in
+                            /var/jenkins_home/*) HOST_WORKSPACE="$JENKINS_HOST_HOME/${WORKSPACE#/var/jenkins_home/}" ;;
+                            *) echo 'Unexpected Jenkins workspace location'; exit 1 ;;
+                        esac
+                        HOST_REPORTS="$HOST_WORKSPACE/reports"
+                        echo "Report bind mount: $HOST_REPORTS -> /app/reports"
+                        docker run --rm --shm-size=512m --user "$(id -u):$(id -g)" -e HOME=/tmp -e XDG_CACHE_HOME=/tmp/.cache --mount "type=bind,source=$HOST_REPORTS,target=/app/reports" selenium-practice-tests:latest
+                    '''
+                }
+            }
+        }
+        stage('Publish Test Results') {
+            steps {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    script {
+                        if (!fileExists('reports/results.xml')) {
+                            error 'No Selenium XML report was produced. Inspect the test stage.'
+                        }
+                        junit testResults: 'reports/results.xml'
+                        archiveArtifacts artifacts: 'reports/results.xml', fingerprint: true
+                    }
+                }
+            }
+        }
+        stage('Email Notification') {
+            steps {
+                script {
+                    def recipient = params.QA_EMAIL?.trim()
+                    if (!recipient) { error 'Set QA_EMAIL to your test recipient.' }
+                    def mail = [to: recipient,
+                        subject: "Selenium: ${env.JOB_NAME} #${env.BUILD_NUMBER} - ${currentBuild.currentResult} - ${env.BUILD_URL}",
+                        body: """Hello QA Team,
+Job: ${env.JOB_NAME}
+Build: ${env.BUILD_NUMBER}
+Status: ${currentBuild.currentResult}
+Build URL: ${env.BUILD_URL}
+"""]
+                    if (fileExists('reports/results.xml')) {
+                        mail.attachmentsPattern = 'reports/results.xml'
+                    }
+                    emailext(mail)
+                }
             }
         }
     }

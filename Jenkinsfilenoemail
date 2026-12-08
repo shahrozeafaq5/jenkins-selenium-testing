@@ -1,49 +1,82 @@
-
 pipeline {
     agent any
-
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        timestamps()
+    }
+    triggers { githubPush() }
+    parameters {
+        string(name: 'QA_EMAIL', defaultValue: 'shahrozeafaq5@gmail.com', description: 'QA recipient for this lab')
+    }
     stages {
-
         stage('Checkout') {
             steps {
-                checkout scm
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    deleteDir()
+                    checkout scm
+                }
             }
         }
-
         stage('Install Dependencies') {
+            when { expression { currentBuild.currentResult == 'SUCCESS' } }
             steps {
-                dir('selenium-project') {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
                     sh '''
+                        cd selenium-project
                         python3 -m venv selenium-env
                         . selenium-env/bin/activate
                         pip install -r requirements.txt
+                        google-chrome --version
+                        pytest --version
                     '''
                 }
             }
         }
-
         stage('Run Selenium Tests') {
+            when { expression { currentBuild.currentResult == 'SUCCESS' } }
             steps {
-                dir('selenium-project') {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
                     sh '''
+                        cd selenium-project
                         . selenium-env/bin/activate
-
-                        # Create reports directory
                         mkdir -p reports
-
-                        # Execute pytest
                         pytest -v --junitxml=reports/results.xml test-suite/
                     '''
                 }
             }
         }
-    }
-
-    post {
-        always {
-            dir('selenium-project') {
-                junit allowEmptyResults: true,
-                      testResults: 'reports/results.xml'
+        stage('Publish Test Results') {
+            steps {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    script {
+                        if (!fileExists('selenium-project/reports/results.xml')) {
+                            error 'No Selenium XML report was produced. Inspect the test stage.'
+                        }
+                        junit testResults: 'selenium-project/reports/results.xml'
+                        archiveArtifacts artifacts: 'selenium-project/reports/results.xml', fingerprint: true
+                    }
+                }
+            }
+        }
+        stage('Email Notification') {
+            steps {
+                script {
+                    def recipient = params.QA_EMAIL?.trim()
+                    if (!recipient) { error 'Set QA_EMAIL to your test recipient.' }
+                    def mail = [to: recipient,
+                        subject: "Selenium: ${env.JOB_NAME} #${env.BUILD_NUMBER} - ${currentBuild.currentResult} - ${env.BUILD_URL}",
+                        body: """Hello QA Team,
+Job: ${env.JOB_NAME}
+Build: ${env.BUILD_NUMBER}
+Status: ${currentBuild.currentResult}
+Build URL: ${env.BUILD_URL}
+"""]
+                    if (fileExists('selenium-project/reports/results.xml')) {
+                        mail.attachmentsPattern = 'selenium-project/reports/results.xml'
+                    }
+                    emailext(mail)
+                }
             }
         }
     }
